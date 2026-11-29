@@ -75,10 +75,18 @@ the same moderation queue, signed «MCP: <client name>»; e-mails, phone numbers
 
 ## Data and licence
 
-The code in this repository is MIT-licensed (see `LICENSE`). **The data is not**: the dictionary, corpus,
+The code in this repository is MIT-licensed (see `LICENSE`). **The data is not** (see `NOTICE`): the dictionary, corpus,
 phrasebook and answers belong to paydadosh.ru and to the authors and publishers of the source editions. Corpus
 sentences are short quotations from copyrighted publications — cite the source when you use them. The results
 are dictionary data, not a check by a native speaker.
+
+## Run it for another language
+
+The server holds no data, so it can serve another language's dictionary, but only after a fork: the tool texts,
+prompt and input normalization in `server.py` are written for Ingush (see
+[What is Ingush-specific](docs/API.md#what-is-ingush-specific)). [`docs/API.md`](docs/API.md)
+describes the backend HTTP API it calls (endpoints, response fields, what is Ingush-specific in `server.py`), and
+[`examples/minimal_backend/`](examples/minimal_backend/) is a small runnable backend over a toy word list.
 
 ## Privacy
 

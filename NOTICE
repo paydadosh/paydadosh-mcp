@@ -1,0 +1,12 @@
+PaydaDosh MCP server
+Copyright (c) 2026 PaydaDosh (https://paydadosh.ru)
+
+The MIT License in LICENSE covers the source code in this repository only.
+
+The dictionary, corpus, phrasebook and other data returned by the PaydaDosh service
+(https://paydadosh.ru, https://mcp.paydadosh.ru/mcp) are not covered by that licence. They belong
+to paydadosh.ru and to the authors and publishers of the source editions. Corpus sentences are
+short quotations from copyrighted publications: cite the source when you use them.
+
+The toy word list in examples/minimal_backend/words.json is invented and is part of the code
+(MIT).
