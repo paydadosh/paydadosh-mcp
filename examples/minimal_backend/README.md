@@ -23,7 +23,7 @@ All commands run from the repository root, in two terminals.
 .venv/bin/python examples/minimal_backend/app.py
 
 # 2. the MCP server, on 127.0.0.1:8010/mcp, with links pointing at the backend's pages
-MCP_SITE_API=http://127.0.0.1:8001 MCP_PUBLIC_SITE=http://127.0.0.1:8001 MCP_IP_SALT=dev .venv/bin/python server.py
+MCP_TEXT_PROFILE=generic MCP_SITE_API=http://127.0.0.1:8001 MCP_PUBLIC_SITE=http://127.0.0.1:8001 MCP_IP_SALT=dev .venv/bin/python server.py
 ```
 
 On Windows PowerShell, use `.venv\Scripts\python.exe` and set each variable first, for example
@@ -58,8 +58,10 @@ The tests in `tests/test_example_backend.py` run the same calls without a networ
    `MCP_ALLOWED_HOSTS=dict.example.org` (and `MCP_ALLOWED_ORIGINS=https://dict.example.org` for browser
    clients). The MCP SDK's DNS-rebinding protection rejects every request whose `Host` is not on the list; the
    defaults cover only `paydadosh.ru` and localhost.
-5. **The rest of `server.py`.** The tool descriptions, instructions, notes and the palochka handling are written
-   for Ingush. Remove the tools you do not serve and translate the texts. The list of places to change is in
+5. **The rest of `server.py`.** `MCP_TEXT_PROFILE=generic` (above) turns off the palochka handling and gives
+   neutral instructions and tool descriptions; `MCP_INSTRUCTIONS_FILE` sets your own instructions. The prompt,
+   notes and legends are still written for Ingush: remove the tools you do not serve and translate the texts in
+   a fork. The list of places to change is in
    [docs/API.md: What is Ingush-specific](../../docs/API.md#what-is-ingush-specific).
 
 The field names `ing` / `ru` (examples) and the directions `ing_to_rus` / `rus_to_ing` are fixed by

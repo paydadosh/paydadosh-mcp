@@ -48,15 +48,20 @@ send their arguments as a query string; POST requests send a JSON body.
   cached.
 - **Size.** A tool result is cut to about 20 KB. Long lists lose items from the end and the result gets
   `truncated: true`.
-- **Input normalization.** Before sending, `normalize_query()` removes zero-width characters and soft hyphens,
-  collapses whitespace and rewrites the Ingush palochka. Lowercase `ӏ` (U+04CF) becomes `Ӏ` (U+04C0). The
-  look-alikes `I l i і І |`, and the digit `1`, also become `Ӏ`, but only next to a Cyrillic letter. Your
-  backend therefore receives uppercase `Ӏ` and must normalize it itself. Pure Latin-script text is not changed.
-  The set includes the **Cyrillic** letters `і` (U+0456) and `І` (U+0406): in Ukrainian, Belarusian, Kazakh,
-  Komi and other languages that use them, they nearly always touch another Cyrillic letter and are rewritten
-  (`літо` becomes `лӀто`). For such a language, remove the rule (item 3 of [What is Ingush-specific](#what-is-ingush-specific)).
-- **Output palochka.** `display()` replaces `ӏ` with `Ӏ` in every string of the result, except under the keys
-  `url`, `path` and `report_url`.
+- **Input normalization** depends on the text profile, `MCP_TEXT_PROFILE`, read at startup (an unknown value
+  stops the server).
+  - `ingush` (default): before sending, `normalize_query()` removes zero-width characters and soft hyphens,
+    collapses whitespace and rewrites the Ingush palochka. Lowercase `ӏ` (U+04CF) becomes `Ӏ` (U+04C0). The
+    look-alikes `I l i і І |`, and the digit `1`, also become `Ӏ`, but only next to a Cyrillic letter. Your
+    backend therefore receives uppercase `Ӏ` and must normalize it itself. Pure Latin-script text is not changed.
+    The set includes the **Cyrillic** letters `і` (U+0456) and `І` (U+0406): in Ukrainian, Belarusian, Kazakh,
+    Komi and other languages that use them, they nearly always touch another Cyrillic letter and are rewritten
+    (`літо` becomes `лӀто`). Use the `generic` profile for such a language.
+  - `generic`: whitespace is collapsed and invisible characters (U+200B, U+200E, U+200F, U+2060, U+FEFF, the
+    soft hyphen) are removed; nothing else changes. ZWNJ and ZWJ (U+200C, U+200D) are kept, because they are
+    part of words in Persian, Kurdish and Indic scripts. `літо`, `кIант` and `к1ант` reach your backend as typed.
+- **Output palochka.** In the `ingush` profile `display()` replaces `ӏ` with `Ӏ` in every string of the result,
+  except under the keys `url`, `path` and `report_url`. In the `generic` profile it changes nothing.
 
 ### Links
 
@@ -416,31 +421,51 @@ Called only with `MCP_EXPOSE_TRAPS=1`, with no parameters.
 
 ## What is Ingush-specific
 
-The server was written for one language. There is **no configuration for the language**: to run it for
-another language today you fork the repository and edit `server.py`. This is what to change:
+The server was written for one language. Two environment variables, read at startup, cover the text rules and
+the texts the model reads first:
 
-1. **Texts the model reads.** `INSTRUCTIONS` (sent at connect time) and `ASSISTANT_RULES` (the prompt, in
-   Russian, with Ingush grammar traps) describe the Ingush dictionary, its tools and its source codes
+- `MCP_TEXT_PROFILE=generic` turns off the palochka rules and the Ingush letter classes (items 3 and 4) and gives
+  neutral server instructions and tool titles and descriptions (items 1 and 2). The default, `ingush`, is the
+  behaviour of paydadosh.ru, unchanged.
+- `MCP_INSTRUCTIONS_FILE` (a UTF-8 text file) replaces the server instructions in either profile. A missing,
+  non-UTF-8 or empty file stops the server at startup.
+
+Everything else on this list still needs a fork of `server.py`:
+
+1. **Texts the model reads.** `INSTRUCTIONS` (sent at connect time; `GENERIC_INSTRUCTIONS` in the `generic`
+   profile, or your `MCP_INSTRUCTIONS_FILE`) and `ASSISTANT_RULES` (the prompt, in Russian, with Ingush grammar
+   traps, served in both profiles) describe the Ingush dictionary, its tools and its source codes
    (БДИМТ09, КУР05, ОЗД80). Also change the prompt's name and title (`ingush_assistant`, "Ingush assistant /
    Ингушский помощник"), `TRAPS_HEADING`, and the FastMCP `name="paydadosh"`, `website_url` and `icons` in
    `create_mcp()`.
-2. **Tool descriptions.** The `TOOLS` list and the `Field(description=…)` of every tool argument mention Ingush
-   and give Ingush examples. Remove from `TOOLS` (and from `INSTRUCTIONS`) the tools your backend does not
-   serve; otherwise the model calls them and gets "temporarily unavailable". The tool names
-   `check_ingush_text` and `ingush_assistant` contain the language name.
-3. **Palochka.** `normalize_query()` (with `_PAL_LETTER`, `_PAL_DIGIT` and `PALOCHKA`) rewrites `I l i і І | 1`
-   next to Cyrillic letters into `Ӏ`, and `display()` rewrites `ӏ` into `Ӏ` in all output. For a language
-   without the palochka, keep only the removal of invisible characters and whitespace in `normalize_query()`,
-   and make `display()` return its input. If your language uses Cyrillic with Latin `i` or `l`, or with the
-   Cyrillic letters `і` / `І` (Ukrainian, Belarusian, Kazakh, Komi, …), the current rule corrupts its text:
-   those letters nearly always touch another Cyrillic letter and become `Ӏ`. Remove the rule.
-4. **Letters.** The classes `[{_CYR}A-Za-z]+` in `_has_whole_word` and `_LETTER` (used by `_whole_word_hit`)
-   decide what counts as a whole word in example filtering. `_CYR` itself is only Cyrillic; `A-Za-z` is added
-   in those two places. Letters outside these ranges, such as `é`, Georgian or Arabic, are treated as word
-   breaks. As a result, `analyze_word` may drop all its examples, and the corpus filter becomes too lenient.
-   Widen those two classes. **Do not add letters to `_CYR`**: it is also the context class of `_PAL_LETTER`
-   and `_PAL_DIGIT`, so `i l I | 1` next to the added letters would become `Ӏ` (`élan` → `éӀan`). Add them to
-   `_CYR` only after removing or replacing the palochka rules (item 3).
+2. **Tool descriptions.** In the `ingush` profile the `TOOLS` list and the `Field(description=…)` of every tool
+   argument mention Ingush and give Ingush examples; the `generic` profile takes titles and descriptions from
+   `GENERIC_TOOL_TEXT` and the second argument of `_doc(…)`. The tool names stay the same in both profiles:
+   `check_ingush_text` (and the prompt `ingush_assistant`) contain the language name. Remove from `TOOLS` (and
+   from the instructions) the tools your backend does not serve; otherwise the model calls them and gets
+   "temporarily unavailable".
+3. **Palochka** (`ingush` profile only). `normalize_query()` (with `_PAL_LETTER`, `_PAL_DIGIT` and `PALOCHKA`)
+   rewrites `I l i і І | 1` next to Cyrillic letters into `Ӏ`, and `display()` rewrites `ӏ` into `Ӏ` in all
+   output. If your language uses Cyrillic with Latin `i` or `l`, or with the Cyrillic letters `і` / `І`
+   (Ukrainian, Belarusian, Kazakh, Komi, …), this rule corrupts its text: those letters nearly always touch
+   another Cyrillic letter and become `Ӏ`. The `generic` profile has no such rule.
+4. **Letters.** `_has_whole_word` and `_whole_word_hit` decide what counts as a whole word in example
+   filtering; both ask `_is_letter()`. In the `ingush` profile a letter is `[{_CYR}A-Za-z]`: letters outside
+   these ranges, such as `é`, Georgian or Arabic, are word breaks, so `analyze_word` may drop all its examples
+   and the corpus filter becomes too lenient. In the `generic` profile a letter is any Unicode letter (category
+   L\*), a combining mark (M\*) or ZWNJ / ZWJ, and the comparison is in NFC (`é` and `e` + U+0301 match). In both
+   profiles digits, `_`, `-` and `'` next to a word are word breaks: `слово1` contains the whole word `слово`,
+   and `м'ясо` contains the whole word `ясо`. In the `generic` profile `_has_whole_word` looks the word up as a
+   substring and checks only its two neighbours (`_occurs_as_word`), so a word that itself contains `-`, `'`,
+   `’` or a Hebrew geresh (`м'ясо`, `будь-який`, `aujourd'hui`, `צה״ל`) keeps its examples; in the `ingush`
+   profile such a word gets no `analyze_word` examples. Scripts written without spaces between words (names
+   starting with CJK, IDEOGRAPHIC, HIRAGANA, KATAKANA, HALFWIDTH KATAKANA, THAI, LAO, KHMER, MYANMAR —
+   `_NO_SPACE_SCRIPTS`) have no visible word boundaries: when the neighbour or the edge of the match is such a
+   character, the neighbour does not join, so the filter is off for them and every hit is kept (`房子` in
+   `我的房子很大`), as in the `ingush` profile. Widen `_is_letter()` or `_NO_SPACE_SCRIPTS` in a fork if your
+   spelling needs it. **Do not
+   add letters to `_CYR`**: it is also the context class of `_PAL_LETTER` and `_PAL_DIGIT`, so `i l I | 1` next
+   to the added letters would become `Ӏ` (`élan` → `éӀan`).
 5. **Noun classes.** `shape_paradigm` keeps only `cls` keys among `в й б д` and adds an Ingush `cls_note`.
    `number_to_words` accepts `noun_class` only from `в, й, б, д`. `shape_numbers` warns when the class is not
    `д` and names the Ingush source of the numbers page. `MAIN_SLOTS["verb"]` and `POS_HINT` fix the slot codes

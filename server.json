@@ -3,7 +3,7 @@
   "name": "ru.paydadosh/dictionary",
   "title": "PaydaDosh — Ingush dictionary",
   "description": "Ingush–Russian dictionary: lookup, paradigms, corpus, draft translation, numbers, text checks",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "websiteUrl": "https://paydadosh.ru/developers",
   "remotes": [
     {

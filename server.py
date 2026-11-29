@@ -40,6 +40,7 @@ import re
 import secrets
 import threading
 import time
+import unicodedata
 from collections import OrderedDict, deque
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -56,13 +57,36 @@ from pydantic import BeforeValidator, Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 HERE = Path(__file__).resolve().parent
 log = logging.getLogger("paydadosh.mcp")
 
 
 def _env(name: str, default: str = "") -> str:
     return (os.getenv(name) or default).strip()
+
+
+# Текстовый профиль (MCP_TEXT_PROFILE, читается при запуске): ingush (по умолчанию) — палочка в запросах и ответах,
+# слова — кириллица и латиница; generic — для другого языка: запрос уходит как набран (только пробелы и невидимые
+# знаки), ответ не трогаем, словом считается любая буква Unicode (L*) с диакритикой (M*). Неизвестное значение —
+# ошибка запуска, а не тихий откат на ингушский.
+TEXT_PROFILES = ("ingush", "generic")
+
+
+def _text_profile(value: str) -> str:
+    profile = (value or "").strip().lower() or "ingush"
+    if profile not in TEXT_PROFILES:
+        raise RuntimeError(f"MCP_TEXT_PROFILE={value!r} is not a known text profile; "
+                           f"use one of: {', '.join(TEXT_PROFILES)}")
+    return profile
+
+
+TEXT_PROFILE = _text_profile(_env("MCP_TEXT_PROFILE", "ingush"))
+
+
+def _doc(ingush: str, generic: str) -> str:
+    """Текст для модели по профилю: ингушский — как был, generic — без ингушских примеров."""
+    return generic if TEXT_PROFILE == "generic" else ingush
 
 
 SITE_API = _env("MCP_SITE_API", "http://127.0.0.1:8000").rstrip("/")      # внутренний адрес сайта
@@ -156,6 +180,56 @@ Tools: search_dictionary, search_terms, analyze_word, get_paradigm, find_example
 translate_draft, number_to_words, check_ingush_text, check_spelling, report_error.\
 """
 
+# Профиль generic: те же правила без ингушского (палочка, чеченские формы, коды изданий, paydadosh.ru).
+GENERIC_INSTRUCTIONS = """\
+A dictionary server: lookup in both directions between the dictionary's language and its contact language, \
+morphological analysis, inflection tables, corpus examples, translation context, a draft machine translator, \
+numbers in words, word-by-word text checks, a spell-checker and error reports to the editors. The server only \
+returns data from the dictionary's backend; the reasoning is yours.
+
+How to answer:
+1. Phrase or "how do you say…": call translation_context first — native-speaker corrections there are the \
+reference, phrasebook and corpus pairs come next; single words — search_dictionary; forms — get_paradigm. \
+For a full sentence or short text you may also call translate_draft for a machine-translation draft and \
+find_examples(mode="semantic") for meaning-matched corpus examples. Many words at once — search_terms; \
+numbers — number_to_words.
+2. Take words and forms of the dictionary's language ONLY from tool results. found=false means the dictionary \
+has no such word: say so, do not invent or "reconstruct" a form; `suggestions` are only possible matches — \
+check them. translate_draft output is ALWAYS a draft (draft=true): machine translation, not checked by a native \
+speaker — say so next to it, never present it as a dictionary fact. Check your own text in the dictionary's \
+language with check_ingush_text (despite its name, it checks text in the dictionary's language) before answering.
+3. Give the user the `url` link for EVERY word or form of the dictionary's language in your answer, and cite \
+the source codes in `sources`. If an entry or meaning has exactly ONE source code, say so right next to it: one \
+printed source is weaker evidence than several.
+4. These are dictionary data, not a native-speaker check: forms with tier=rule and analyses with \
+confidence=hypothesis are unverified — say so.
+5. If the user says a form or translation is wrong, give them the item's `report_url`. Call report_error \
+yourself ONLY when the user explicitly asks you to send the report, with their own description and no personal \
+data; never report on your own initiative and never promise a fix.
+6. Some notes and legends in results are in Russian (the server's built-in texts); translate them for the user \
+when needed.
+
+Tools: search_dictionary, search_terms, analyze_word, get_paradigm, find_examples, translation_context, \
+translate_draft, number_to_words, check_ingush_text, check_spelling, report_error.\
+"""
+
+
+def _server_instructions(profile: str, path: str) -> str:
+    """Инструкции сервера (initialize): файл MCP_INSTRUCTIONS_FILE (UTF-8) главнее профиля; файла нет, он не
+    читается или пуст — ошибка запуска."""
+    if path:
+        try:
+            text = Path(path).read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise RuntimeError(f"MCP_INSTRUCTIONS_FILE={path!r} cannot be read as UTF-8 text: {exc}") from exc
+        if not text.strip():
+            raise RuntimeError(f"MCP_INSTRUCTIONS_FILE={path!r} is empty")
+        return text.strip()
+    return GENERIC_INSTRUCTIONS if profile == "generic" else INSTRUCTIONS
+
+
+SERVER_INSTRUCTIONS = _server_instructions(TEXT_PROFILE, _env("MCP_INSTRUCTIONS_FILE"))
+
 # Подсказка «Ингушский помощник»: сжатые правила помощника сайта (порядок источников и главные ловушки).
 ASSISTANT_RULES = """\
 Ты отвечаешь на вопросы об ингушском языке, опираясь ТОЛЬКО на инструменты PaydaDosh. Лучше честно сказать
@@ -229,10 +303,14 @@ PALOCHKA = "Ӏ"
 _PAL_LETTER = re.compile(rf"(?<=[{_CYR}])[IliіІ|]|(?<![A-Za-z])[IliіІ|](?=[{_CYR}])")
 _PAL_DIGIT = re.compile(rf"(?<=[{_CYR}])1(?!\d)|(?<!\d)1(?=[{_CYR}])")
 _INVISIBLE = re.compile("[\u200b-\u200f\u2060\ufeff\u00ad]")   # нулевой ширины, мягкий перенос
+# generic: ZWNJ/ZWJ (U+200C/U+200D) оставляем — в персидском, курдском, индийских письмах и эмодзи они часть слова
+_INVISIBLE_GENERIC = re.compile("[\u200b\u200e\u200f\u2060\ufeff\u00ad]")
 
 
 def normalize_query(text: str) -> str:
-    """Вход инструмента: пробелы, невидимые знаки, палочка в любом написании → Ӏ."""
+    """Вход инструмента: пробелы, невидимые знаки, палочка в любом написании → Ӏ (generic — без палочки)."""
+    if TEXT_PROFILE == "generic":
+        return " ".join(_INVISIBLE_GENERIC.sub("", text or "").split())
     s = _INVISIBLE.sub("", text or "")
     s = " ".join(s.split())
     s = s.replace("ӏ", PALOCHKA)
@@ -244,9 +322,10 @@ _KEEP_AS_IS = {"url", "path", "report_url"}   # адреса не трогаем
 
 
 def display(obj: Any) -> Any:
-    """Палочка в ответе — одна, Ӏ (U+04C0), как в заголовках словаря; в нормализованных полях сайта лежит ӏ."""
+    """Палочка в ответе — одна, Ӏ (U+04C0), как в заголовках словаря; в нормализованных полях сайта лежит ӏ.
+    Профиль generic строк не меняет (обходит структуру так же, копией)."""
     if isinstance(obj, str):
-        return obj.replace("ӏ", PALOCHKA)
+        return obj if TEXT_PROFILE == "generic" else obj.replace("ӏ", PALOCHKA)
     if isinstance(obj, list):
         return [display(x) for x in obj]
     if isinstance(obj, dict):
@@ -862,6 +941,11 @@ def _has_whole_word(text: str, keys: list[str]) -> bool:
     """Слово (форма или лемма) стоит в предложении целым словом, а не куском другого."""
     if not keys:
         return True
+    if TEXT_PROFILE == "generic":
+        # ключ ищем подстрокой (в нём могут быть дефис, апостроф, гереш: «будь-який», «м'ясо», «צה״ל») и берём
+        # вхождение, у которого соседи слева и справа не продолжают слово (_joins); сравнение в NFC — «é» = «e + ́»
+        t = unicodedata.normalize("NFC", _wkey(text))
+        return any(_occurs_as_word(t, unicodedata.normalize("NFC", k)) for k in keys if k)
     words = re.findall(rf"[{_CYR}A-Za-z]+", _wkey(text))
     return any(k in words for k in keys)
 
@@ -1028,6 +1112,45 @@ def _parts_text(parts: Any) -> str:
 
 _OWN_HOSTS = {"paydadosh.ru", "www.paydadosh.ru", "127.0.0.1", "localhost"}
 _LETTER = re.compile(rf"[{_CYR}A-Za-z]")
+_JOINERS = "\u200c\u200d"   # ZWNJ/ZWJ — внутри слова (generic не снимает их во входе)
+
+
+def _is_letter(ch: str) -> bool:
+    """Знак слова для проверок «целым словом». ingush — кириллица и A–Z/a–z; generic — любая буква Unicode (L*),
+    диакритика (M*) и ZWNJ/ZWJ. Цифры, «_», дефис и апостроф в обоих профилях — граница слова."""
+    if TEXT_PROFILE == "generic":
+        return unicodedata.category(ch)[0] in "LM" or ch in _JOINERS
+    return bool(_LETTER.match(ch))
+
+
+# generic: письма без пробелов между словами — там граница слова по буквам не видна, и фильтр «целым словом»
+# для них выключен (как в профиле ingush, где эти знаки и так не буквы): «房子» в «我的房子很大» — целое слово
+_NO_SPACE_SCRIPTS = ("CJK ", "IDEOGRAPHIC ", "HIRAGANA ", "KATAKANA", "HALFWIDTH KATAKANA ",
+                     "THAI ", "LAO ", "KHMER ", "MYANMAR ")
+
+
+def _no_space_script(ch: str) -> bool:
+    return unicodedata.name(ch, "").startswith(_NO_SPACE_SCRIPTS)
+
+
+def _joins(neighbour: str, edge: str) -> bool:
+    """generic: знак рядом с найденным куском продолжает слово — буква/диакритика/ZWNJ и ни он, ни крайний знак
+    куска не из письма без пробелов."""
+    return bool(neighbour) and _is_letter(neighbour) and not (
+        _no_space_script(neighbour) or (bool(edge) and _no_space_script(edge)))
+
+
+def _occurs_as_word(text: str, key: str) -> bool:
+    """generic: key стоит в text хотя бы раз так, что ни левый, ни правый сосед не продолжают слово."""
+    start = text.find(key)
+    while start >= 0:
+        end = start + len(key)
+        before = text[start - 1] if start else ""
+        after = text[end] if end < len(text) else ""
+        if not _joins(before, key[0]) and not _joins(after, key[-1]):
+            return True
+        start = text.find(key, start + 1)
+    return False
 
 
 def own_path(url: Any) -> str:
@@ -1057,7 +1180,12 @@ def _whole_word_hit(parts: Any) -> bool:
             continue
         before = str(parts[i - 1][0]) if i > 0 else ""
         after = str(parts[i + 1][0]) if i + 1 < len(parts) else ""
-        if not (before and _LETTER.match(before[-1])) and not (after and _LETTER.match(after[0])):
+        if TEXT_PROFILE == "generic":
+            hit = str(p[0])
+            if not _joins(before[-1:], hit[:1]) and not _joins(after[:1], hit[-1:]):
+                return True
+            continue
+        if not (before and _is_letter(before[-1])) and not (after and _is_letter(after[0])):
             return True
     return False
 
@@ -1410,10 +1538,13 @@ def _unknown_log(words_key: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
 
 async def search_dictionary(
     ctx: Context,
-    query: Annotated[str, Field(min_length=1, max_length=100, description=(
-        "Ingush or Russian word or short phrase, e.g. «дог», «кӀант», «гӀалгӀай», «сердце», «закрыть»."))],
-    direction: Annotated[Literal["auto", "ing_to_rus", "rus_to_ing"], Field(description=(
-        "auto (default) detects the language; ing_to_rus — the query is Ingush; rus_to_ing — Russian."))] = "auto",
+    query: Annotated[str, Field(min_length=1, max_length=100, description=_doc(
+        "Ingush or Russian word or short phrase, e.g. «дог», «кӀант», «гӀалгӀай», «сердце», «закрыть».",
+        "A word or short phrase in the dictionary's language or in its contact language."))],
+    direction: Annotated[Literal["auto", "ing_to_rus", "rus_to_ing"], Field(description=_doc(
+        "auto (default) detects the language; ing_to_rus — the query is Ingush; rus_to_ing — Russian.",
+        "auto (default) detects the language; ing_to_rus — the query is in the dictionary's language; "
+        "rus_to_ing — in the contact language."))] = "auto",
     limit: Annotated[int, Field(ge=1, le=10, description="Max headwords to return (1–10).")] = 5,
 ) -> ToolOut:
     q = _word_arg(query)
@@ -1429,8 +1560,9 @@ async def search_dictionary(
 
 async def analyze_word(
     ctx: Context,
-    word: Annotated[str, Field(min_length=1, max_length=100, description=(
-        "One Ingush word form, e.g. «дегаш», «аргдий», «цӀагӀа», «бераша»."))],
+    word: Annotated[str, Field(min_length=1, max_length=100, description=_doc(
+        "One Ingush word form, e.g. «дегаш», «аргдий», «цӀагӀа», «бераша».",
+        "One word form in the dictionary's language."))],
 ) -> ToolOut:
     w = _word_arg(word)
 
@@ -1445,10 +1577,12 @@ async def analyze_word(
 
 async def get_paradigm(
     ctx: Context,
-    word: Annotated[str, Field(min_length=1, max_length=100, description=(
-        "Ingush lemma or any of its forms, e.g. «дог», «дегаш», «ала», «кӀант»."))],
-    part_of_speech: Annotated[Literal["any", "noun", "verb", "adj"], Field(description=(
-        "Pick the table type when the word is both, e.g. «ала» (verb 'to say' / noun 'flame')."))] = "any",
+    word: Annotated[str, Field(min_length=1, max_length=100, description=_doc(
+        "Ingush lemma or any of its forms, e.g. «дог», «дегаш», «ала», «кӀант».",
+        "A lemma or any of its forms in the dictionary's language."))],
+    part_of_speech: Annotated[Literal["any", "noun", "verb", "adj"], Field(description=_doc(
+        "Pick the table type when the word is both, e.g. «ала» (verb 'to say' / noun 'flame').",
+        "Pick the table type when the word is both a noun and a verb (or an adjective)."))] = "any",
     entry_id: Annotated[int, Field(ge=0, description=(
         "Optional id of a headword from search_dictionary — picks the right homonym."))] = 0,
     main_only: Annotated[bool, Field(description=(
@@ -1474,12 +1608,15 @@ async def get_paradigm(
 
 async def find_examples(
     ctx: Context,
-    word: Annotated[str, Field(min_length=2, max_length=120, description=(
+    word: Annotated[str, Field(min_length=2, max_length=120, description=_doc(
         "Ingush or Russian word (mode='lexical', default) or a short phrase/idea (mode='semantic'), "
-        "e.g. «дог», «бӀаргаш», «сердце», «пойти в гости»."))],
-    mode: Annotated[Literal["lexical", "semantic"], Field(description=(
+        "e.g. «дог», «бӀаргаш», «сердце», «пойти в гости».",
+        "A word in either language (mode='lexical', default) or a short phrase/idea (mode='semantic')."))],
+    mode: Annotated[Literal["lexical", "semantic"], Field(description=_doc(
         "lexical (default) — exact word and its forms in the corpus; "
-        "semantic — meaning-based search across both Ingush and Russian queries."))] = "lexical",
+        "semantic — meaning-based search across both Ingush and Russian queries.",
+        "lexical (default) — exact word and its forms in the corpus; "
+        "semantic — meaning-based search, queries in either language."))] = "lexical",
 ) -> ToolOut:
     w = normalize_query(word)[:120]
 
@@ -1511,9 +1648,10 @@ async def find_examples(
 
 async def translation_context(
     ctx: Context,
-    question: Annotated[str, Field(min_length=1, max_length=500, description=(
+    question: Annotated[str, Field(min_length=1, max_length=500, description=_doc(
         "The user's question or phrase as is, e.g. «Как сказать „я хочу домой“?», «Мел ха яьннай хьа?», "
-        "«как ты себя чувствуешь»."))],
+        "«как ты себя чувствуешь».",
+        "The user's question or phrase as is, in either language."))],
 ) -> ToolOut:
     q = normalize_query(question)[:500]
 
@@ -1528,12 +1666,15 @@ async def translation_context(
 
 async def translate_draft(
     ctx: Context,
-    text: Annotated[str, Field(min_length=1, max_length=1000, description=(
+    text: Annotated[str, Field(min_length=1, max_length=1000, description=_doc(
         "Russian or Ingush sentence or short text to translate (first 400 characters, up to 5 sentences). "
-        "E.g. «Мы хотим, чтобы наш язык жил.» or «Дог дика да цун.»"))],
-    direction: Annotated[Literal["auto", "ru2inh", "inh2ru"], Field(description=(
+        "E.g. «Мы хотим, чтобы наш язык жил.» or «Дог дика да цун.»",
+        "A sentence or short text in either language to translate (first 400 characters, up to 5 sentences)."))],
+    direction: Annotated[Literal["auto", "ru2inh", "inh2ru"], Field(description=_doc(
         "ru2inh (Russian → Ingush), inh2ru (Ingush → Russian), or auto (default). "
-        "Pass ru2inh or inh2ru explicitly when you know the source language."))] = "auto",
+        "Pass ru2inh or inh2ru explicitly when you know the source language.",
+        "ru2inh (contact language → the dictionary's language), inh2ru (the dictionary's language → contact "
+        "language), or auto (default). Pass ru2inh or inh2ru explicitly when you know the source language."))] = "auto",
 ) -> ToolOut:
     norm = normalize_query(text)
     t, truncated = norm[:MT_TEXT_MAX], len(norm) > MT_TEXT_MAX
@@ -1568,8 +1709,9 @@ async def translate_draft(
 async def search_terms(
     ctx: Context,
     terms: Annotated[list[Annotated[str, Field(min_length=1, max_length=100)]], Field(
-        min_length=1, max_length=BATCH_MAX, description=(
-            "Up to 50 Ingush or Russian words, e.g. [«дог», «кӀант», «сердце»]."))],
+        min_length=1, max_length=BATCH_MAX, description=_doc(
+            "Up to 50 Ingush or Russian words, e.g. [«дог», «кӀант», «сердце»].",
+            "Up to 50 words in the dictionary's language or its contact language."))],
     direction: Annotated[Literal["auto", "ing_to_rus", "rus_to_ing"], Field(description=(
         "auto (default) detects the language of each word; ing_to_rus / rus_to_ing for all of them."))] = "auto",
 ) -> ToolOut:
@@ -1603,11 +1745,13 @@ async def number_to_words(
     number: Annotated[str, Field(pattern=r"^\d{1,21}$", description=(
         "A whole number written with digits only, from 0 to 10^21 − 1, e.g. \"44\", \"1999\", \"2026\".")),
         BeforeValidator(_digits)],
-    noun_class: Annotated[Literal["any", "в", "й", "б", "д"], Field(description=(
+    noun_class: Annotated[Literal["any", "в", "й", "б", "д"], Field(description=_doc(
         "Grammatical class of the counted noun {в, й, б, д}, or any (default). Picks the class forms of the "
         "collective / distributive numerals of 4 and 14 from the page's reference table. Words from «диъ» (4), "
         "«дийтта» (14), «дезткъа» (80) change by class in every numeral; the answer gives them in class д only "
-        "and lists them in class_variable."))] = "any",
+        "and lists them in class_variable.",
+        "Noun class of the counted noun, if the dictionary's language has classes (the values в, й, б, д are "
+        "fixed by this server), or any (default)."))] = "any",
 ) -> ToolOut:
     n = number.lstrip("0") or "0"
     cls = "" if noun_class == "any" else noun_class
@@ -1624,11 +1768,14 @@ async def number_to_words(
 
 async def report_error(
     ctx: Context,
-    problem: Annotated[str, Field(min_length=3, max_length=REPORT_TEXT_MAX, description=(
-        "What is wrong, in the user's words (Russian or English), up to 1000 characters."))],
-    word: Annotated[str, Field(max_length=100, description="The Ingush or Russian word concerned.")] = "",
-    card_url: Annotated[str, Field(max_length=300, description=(
-        "The paydadosh.ru word page (`url` from search_dictionary / get_paradigm), if there is one."))] = "",
+    problem: Annotated[str, Field(min_length=3, max_length=REPORT_TEXT_MAX, description=_doc(
+        "What is wrong, in the user's words (Russian or English), up to 1000 characters.",
+        "What is wrong, in the user's words, up to 1000 characters."))],
+    word: Annotated[str, Field(max_length=100, description=_doc(
+        "The Ingush or Russian word concerned.", "The word concerned."))] = "",
+    card_url: Annotated[str, Field(max_length=300, description=_doc(
+        "The paydadosh.ru word page (`url` from search_dictionary / get_paradigm), if there is one.",
+        "The word page (`url` from search_dictionary / get_paradigm), if there is one."))] = "",
     sentence: Annotated[str, Field(max_length=300, description=(
         "The sentence or form concerned, if the error is in an example or a translation."))] = "",
     suggestion: Annotated[str, Field(max_length=REPORT_TEXT_MAX, description=(
@@ -1684,9 +1831,11 @@ async def report_error(
 
 async def check_ingush_text(
     ctx: Context,
-    text: Annotated[str, Field(min_length=1, max_length=5000, description=(
+    text: Annotated[str, Field(min_length=1, max_length=5000, description=_doc(
         "Ingush text to verify — typically your own draft answer; Russian words in it are recognised and "
-        "skipped. The first 1000 characters are checked. E.g. «Сона веза хьо кхоана»."))],
+        "skipped. The first 1000 characters are checked. E.g. «Сона веза хьо кхоана».",
+        "Text in the dictionary's language to verify — typically your own draft answer; words of the contact "
+        "language are recognised and skipped. The first 1000 characters are checked."))],
 ) -> ToolOut:
     t, truncated = _text_arg(text)
 
@@ -1703,8 +1852,9 @@ async def check_ingush_text(
 
 async def check_spelling(
     ctx: Context,
-    text: Annotated[str, Field(min_length=1, max_length=5000, description=(
-        "Ingush text; the first 1000 characters are checked. E.g. «Сона веза хьо гӀулакха»."))],
+    text: Annotated[str, Field(min_length=1, max_length=5000, description=_doc(
+        "Ingush text; the first 1000 characters are checked. E.g. «Сона веза хьо гӀулакха».",
+        "Text in the dictionary's language; the first 1000 characters are checked."))],
 ) -> ToolOut:
     t, truncated = _text_arg(text)
 
@@ -1822,6 +1972,85 @@ TOOLS: list[tuple[Callable[..., Any], str, str, str]] = [
 ]
 
 
+# Профиль generic: те же инструменты (имена — протокол, не меняем), заголовки и описания без ингушских примеров.
+GENERIC_TOOL_TEXT: dict[str, tuple[str, str]] = {
+    "search_dictionary": ("Search the dictionary", (
+        "Look up a word in the dictionary, both ways: from the dictionary's language to its contact language and "
+        "back (inflected forms of the contact language may be reduced to the dictionary form). Returns headwords "
+        "with part of speech, definition, the codes of the printed sources and a link to the word page. If the "
+        "query is an inflected form, `wordform_of` names its lemma — call analyze_word for the full analysis. "
+        "found=false means the dictionary has no such word: say so, do not invent one.")),
+    "analyze_word": ("Analyze a word form", (
+        "Morphological analysis of one word form of the dictionary's language: lemma, part of speech, "
+        "grammatical description, confidence (high / medium / hypothesis), morpheme segmentation, dictionary "
+        "gloss and alternative analyses, plus up to 3 corpus examples with translation. If the form is unknown, "
+        "returns found=false with spelling suggestions — do not invent a form.")),
+    "get_paradigm": ("Get all forms of a word", (
+        "Inflection table of a word as on its word page. `word` is always required: a lemma or any form; "
+        "entry_id from search_dictionary additionally picks the homonym. Every form has a reliability tier: "
+        "verified (checked by a moderator or native speaker), dictionary (printed in a dictionary), corpus "
+        "(attested in texts), rule (generated by rules, not attested — may be wrong), auto (filled "
+        "automatically, unchecked). main_only=true returns only the principal rows.")),
+    "find_examples": ("Find example sentences", (
+        "Up to 5 sentences from the corpus with translation where available and the source. `translation` tells "
+        "where the translation comes from (translation_legend): verified, published, ai_approved, draft "
+        "(machine translation not checked by a native speaker — never present it as a translation), none. "
+        "mode='lexical' (default) matches the exact word and its forms (first page only); mode='semantic' "
+        "searches by meaning (shared limit for all MCP clients). Sentences are short quotations from "
+        "publications — always cite the source.")),
+    "translation_context": ("Get the translation context for a question", (
+        "Everything the dictionary knows that is relevant to translating a phrase or answering a question: "
+        "native-speaker corrections approved by the editors (use them verbatim), phrasebook phrases (check the "
+        "occasion), parallel sentences from the corpus, dictionary entries, paradigms, grammar notes, answers "
+        "from native speakers and ready_answers (use=verbatim — take it as is; use=reference — check it). Call it "
+        "FIRST for any phrase translation. Heavier than other tools: limited to 20 calls per minute.")),
+    "translate_draft": ("Draft machine translation", (
+        "A DRAFT machine translation between the contact language and the dictionary's language (up to 400 "
+        "characters and 5 sentences). Every answer has draft=true and draft_note: it is machine output, not "
+        "checked by a native speaker — never present it as a dictionary fact. Sentences that match an editor's "
+        "correction come with verified=true; into the dictionary's language every word is checked against the "
+        "dictionary (`word_check`) and unverified words are flagged. Limited: 10 calls per minute per address "
+        "and a shared daily limit for all MCP clients. Texts up to 60 characters are kept in our log; longer "
+        "ones — only their length, direction and unverified words.")),
+    "search_terms": ("Look up many words at once", (
+        "Batch dictionary lookup: up to 50 words in one call. For each word: found, the best headword, part of "
+        "speech, a short definition, source codes and the word page link; an inflected form points to its "
+        "lemma; a miss has suggestions; a word marked skipped=true was not checked in time — retry it. Counts as "
+        "one call per 5 words in the rate limit. For the full entry use search_dictionary. Our log keeps the "
+        "first 64 characters of the word list and up to 30 words that were not found.")),
+    "number_to_words": ("Write a number in words", (
+        "A number (a string of digits, up to 10^21 − 1) written in words of the dictionary's language, as the "
+        "dictionary's backend builds it: cardinal, ordinal and, where the language has them, collective "
+        "numerals and class forms. Words listed in class_variable agree with the noun and are given in one "
+        "class only — do not make up the others. Use it instead of composing numerals yourself.")),
+    "report_error": ("Report an error to the editors", (
+        "Send an error report (wrong form, translation, example…) to the editors' moderation queue. Call it ONLY "
+        "when the user explicitly asks you to report the error, with their description; otherwise give them the "
+        "item's report_url. Give word, card_url (the word page) or sentence, the problem and, if known, the "
+        "correct form. No personal data (names, e-mails and phone numbers are removed). Limited: 5 reports per "
+        "hour per address, 50 per day for all clients. The editors do not reply through MCP — do not promise a "
+        "fix.")),
+    "check_ingush_text": ("Check text word by word", (
+        "Verify a text in the dictionary's language (despite the tool's name) — typically your own draft answer "
+        "before you send it. Every word gets a verdict: confirmed (found in the dictionary, the spelling "
+        "lexicon, a form table, a confident analyzer reading, the corpus or native speakers' material) or "
+        "unverified (likely an error or an invented form, with suggestions). Words of the contact language are "
+        "skipped. Replace or flag every unverified word. Only the unverified words are kept in our log, not "
+        "the text.")),
+    "check_spelling": ("Spell-check text", (
+        "Spell-check a person's text in the dictionary's language (up to 1000 characters). Returns each "
+        "problematic word with its position, kind and suggestions, grammar warnings and, for short phrases, a "
+        "corrected phrase. Only the misspelled words are kept in our log, not the text.")),
+}
+
+
+def tool_texts() -> list[tuple[Callable[..., Any], str, str, str]]:
+    """TOOLS с заголовками и описаниями текущего профиля."""
+    if TEXT_PROFILE != "generic":
+        return TOOLS
+    return [(fn, name, *GENERIC_TOOL_TEXT[name]) for fn, name, _title, _desc in TOOLS]
+
+
 def ingush_assistant(question: str = "", traps: str = "") -> str:
     """Правила ответа об ингушском языке с опорой на инструменты PaydaDosh (+ «частые ошибки», если включены)."""
     text = ASSISTANT_RULES
@@ -1877,7 +2106,7 @@ def host_allowed(host: str) -> bool:
 def create_mcp() -> FastMCP:
     mcp = FastMCP(
         name="paydadosh",
-        instructions=INSTRUCTIONS,
+        instructions=SERVER_INSTRUCTIONS,
         website_url=PUBLIC_SITE + "/developers",
         icons=[Icon(src=PUBLIC_SITE + "/static/apple-touch-icon.png", mimeType="image/png", sizes=["180x180"])],
         host=HOST,
@@ -1897,7 +2126,7 @@ def create_mcp() -> FastMCP:
         ),
     )
     mcp._mcp_server.version = VERSION
-    for fn, name, title, description in TOOLS:
+    for fn, name, title, description in tool_texts():
         hints = _WRITE if name in WRITE_TOOLS else _READ_ONLY
         mcp.add_tool(fn, name=name, title=title, description=description,
                      annotations=ToolAnnotations(title=title, **hints))

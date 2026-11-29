@@ -82,11 +82,34 @@ are dictionary data, not a check by a native speaker.
 
 ## Run it for another language
 
-The server holds no data, so it can serve another language's dictionary, but only after a fork: the tool texts,
-prompt and input normalization in `server.py` are written for Ingush (see
-[What is Ingush-specific](docs/API.md#what-is-ingush-specific)). [`docs/API.md`](docs/API.md)
+The server holds no data, so it can serve another language's dictionary. [`docs/API.md`](docs/API.md)
 describes the backend HTTP API it calls (endpoints, response fields, what is Ingush-specific in `server.py`), and
 [`examples/minimal_backend/`](examples/minimal_backend/) is a small runnable backend over a toy word list.
+
+Start the server with `MCP_TEXT_PROFILE=generic`. The variable is read once at startup; the default, `ingush`, is
+the behaviour of paydadosh.ru.
+
+| | `ingush` (default) | `generic` |
+|---|---|---|
+| Query text sent to the backend | whitespace and invisible characters cleaned; `ӏ` and the look-alikes `I l i і І \| 1` next to a Cyrillic letter become the palochka `Ӏ` (`кIант` → `кӀант`, but also Ukrainian `літо` → `лӀто`) | whitespace and invisible characters cleaned, everything else as typed (ZWNJ / ZWJ are kept: they are part of words in Persian and Indic scripts) |
+| Strings in results | `ӏ` → `Ӏ` everywhere except links | unchanged |
+| "Whole word" filters of examples (`analyze_word`, `find_examples`) | Cyrillic and A–Z / a–z letters | any Unicode letter (L\*) with its combining marks (M\*), compared in NFC; ZWNJ / ZWJ join |
+| Server instructions | Ingush (palochka, source codes, Chechen forms) | neutral |
+| Tool titles and descriptions | Ingush examples | neutral; tool names and argument schemas are the same |
+
+In both profiles digits, `_`, `-` and `'` next to a word are word breaks for the "whole word" filters. In the
+`generic` profile a word may itself contain them: `м'ясо`, `будь-який`, `aujourd'hui` or `צה״ל` keep their
+examples. Languages written without spaces between words (Chinese, Japanese, Thai, Lao, Khmer, Myanmar) show
+no word boundaries in their letters, so for them the filter is off and every corpus hit is kept, as in the
+`ingush` profile.
+
+`MCP_INSTRUCTIONS_FILE=/path/to/instructions.txt` (UTF-8) replaces the server instructions in either profile:
+describe your dictionary, its source codes and its spelling there. An unknown profile, or an instructions file
+that is missing, not UTF-8 or empty, stops the server at startup.
+
+Still Ingush in both profiles, to change in a fork: the `ingush_assistant` prompt, the noun classes {в, й, б, д},
+the Russian notes and legends in results, and the tool name `check_ingush_text` (see
+[What is Ingush-specific](docs/API.md#what-is-ingush-specific)).
 
 ## Privacy
 
@@ -143,6 +166,8 @@ python mcp_stats.py data/ --days 30                                             
 | `MCP_REPORTS_PER_HOUR` / `MCP_REPORTS_PER_DAY` | `5` / `50` | `report_error` per IP per hour / for all clients per day |
 | `MCP_BATCH_UNITS_PER_MINUTE` | `20` | `search_terms` units per IP per minute (1 unit = 5 words) |
 | `MCP_SEMANTIC_GLOBAL_PER_MINUTE` / `MCP_SEMANTIC_GLOBAL_PER_DAY` | `30` / `2000` | `find_examples(mode="semantic")` for all clients together |
+| `MCP_TEXT_PROFILE` | `ingush` | text rules: `ingush` (palochka, Ingush texts for the model) or `generic` (text as typed, neutral texts) — see [Run it for another language](#run-it-for-another-language) |
+| `MCP_INSTRUCTIONS_FILE` | — | UTF-8 file with the server instructions; replaces the profile's instructions |
 | `MCP_EXPOSE_TRAPS` | `0` | `1` — add the section «Частые ошибки моделей на ингушском» (served by the site) to the `ingush_assistant` prompt |
 | `MCP_ALLOWED_HOSTS` / `MCP_ALLOWED_ORIGINS` | paydadosh.ru, localhost | Host / Origin checks |
 
